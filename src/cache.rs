@@ -1,12 +1,14 @@
 use icicle_bn254::curve::ScalarField;
 use icicle_core::ntt::{get_root_of_unity, initialize_domain, release_domain, NTTInitDomainConfig};
 use icicle_core::traits::{FieldImpl, MontgomeryConvertible};
-use icicle_runtime::memory::{DeviceVec, HostOrDeviceSlice, HostSlice};
+use icicle_runtime::memory::{DeviceVec, HostSlice};
 use icicle_runtime::stream::IcicleStream;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use std::collections::HashMap;
 use serde::Deserialize;
 use serde::de::Deserializer;
+use parking_lot::RwLock;
+use std::sync::Arc;
 
 #[cfg(not(feature = "coset-gen"))]
 use std::fs::File;
@@ -111,6 +113,100 @@ impl<'de> Deserialize<'de> for VerificationKey {
 pub struct CacheManager {
     cache: HashMap<String, ZKeyCache>,
     last_key: String,
+}
+
+// Thread-safe wrapper for CacheManager
+pub struct ThreadSafeCacheManager {
+    inner: Arc<RwLock<CacheManager>>,
+    // Per-device NTT domain locks to handle domain initialization
+    domain_locks: Arc<RwLock<HashMap<String, Arc<RwLock<()>>>>>,
+}
+
+impl Clone for ThreadSafeCacheManager {
+    fn clone(&self) -> Self {
+        ThreadSafeCacheManager {
+            inner: Arc::clone(&self.inner),
+            domain_locks: Arc::clone(&self.domain_locks),
+        }
+    }
+}
+
+impl Default for ThreadSafeCacheManager {
+    fn default() -> Self {
+        ThreadSafeCacheManager {
+            inner: Arc::new(RwLock::new(CacheManager::default())),
+            domain_locks: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl ThreadSafeCacheManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.inner.read().contains(key)
+    }
+
+    pub fn compute_and_insert(&self, cache_key: &str, zkey_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+        // Check if already cached (optimistic read)
+        if self.contains(cache_key) {
+            return Ok(());
+        }
+
+        // Use write lock to compute and insert
+        let mut manager = self.inner.write();
+
+        // Double-check after acquiring write lock (prevent duplicate work)
+        if manager.contains(cache_key) {
+            return Ok(());
+        }
+
+        let computed_cache = manager.compute(zkey_path)?;
+        manager.insert_cache(cache_key, computed_cache);
+        Ok(())
+    }
+
+    /// Get a domain lock for a specific cache key to serialize NTT domain operations
+    fn get_domain_lock(&self, cache_key: &str) -> Arc<RwLock<()>> {
+        let mut locks = self.domain_locks.write();
+        locks.entry(cache_key.to_string())
+            .or_insert_with(|| Arc::new(RwLock::new(())))
+            .clone()
+    }
+
+    /// Access cached zkey data with proper NTT domain initialization
+    /// The callback receives immutable access to the ZKeyCache
+    pub fn with_cache<Func, R>(&self, cache_key: &str, f: Func) -> Result<R, Box<dyn std::error::Error>>
+    where
+        Func: FnOnce(&ZKeyCache) -> Result<R, Box<dyn std::error::Error>>,
+    {
+        use crate::F;
+
+        // Acquire domain lock for this cache key to serialize NTT domain operations
+        let domain_lock = self.get_domain_lock(cache_key);
+        let _domain_guard = domain_lock.write();
+
+        // Read access to the cache
+        let manager = self.inner.read();
+        let cache = manager.cache.get(cache_key)
+            .ok_or_else(|| format!("Cache key not found: {}", cache_key))?;
+
+        // Initialize NTT domain for this cache
+        let domain: F = get_root_of_unity(cache.zkey.domain_size as u64);
+        let cfg = NTTInitDomainConfig::default();
+        initialize_domain(domain, &cfg)
+            .map_err(|e| format!("Failed to initialize NTT domain: {:?}", e))?;
+
+        // Execute callback with cache access
+        let result = f(cache);
+
+        // Note: Domain is released when switching to a different key
+        // For now, we keep it initialized for performance
+
+        result
+    }
 }
 
 impl CacheManager {
